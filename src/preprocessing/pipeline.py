@@ -1,78 +1,77 @@
+import os
 import re
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
+
 import numpy as np
+import pandas as pd
 from PIL import Image
+from tqdm.auto import tqdm
 
-from .labels import build_label, LABEL_BALL, LABEL_CAR, PALETTE
+from .labels import BALL, CAR, LABEL_COLORS, build_label
+
+IMAGE_EXTENSIONS = (".jpg", ".jpeg", ".png")
 
 
-def process_directory(
-    rgb_dir: str | Path,
-    mask_dir: str | Path,
-    out_dir: str | Path,
-    rgb_pattern: str = r"RL_RGB_(.+)\.png",
-    mask_pattern: str = r"RL_MASK_(.+)\.png",
-    save_colored: bool = True,
-    verbose: bool = True,
-    **build_kwargs,
-) -> None:
-    """Build and save labels for every matching pair in two directories."""
-    rgb_dir = Path(rgb_dir)
-    mask_dir = Path(mask_dir)
-    out_dir = Path(out_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
+def _index_after_prefix(path, prefix):
+    match = re.match(rf"^{prefix}(\d+)", path.name)
+    return int(match.group(1)) if match else 0
 
-    rgb_re = re.compile(rgb_pattern)
-    mask_re = re.compile(mask_pattern)
 
-    rgb_by_stem: dict[str, Path] = {}
-    for p in sorted(rgb_dir.iterdir()):
-        if not p.is_file():
-            continue
-        m = rgb_re.match(p.name)
-        if m:
-            rgb_by_stem[m.group(1)] = p
+def rename_new_screenshots(rgb_dir, mask_dir):
+    """Renames screenshots that are not yet named RL_RGB_<n> / RL_MASK_<n>, continuing the numbering."""
+    rgb_dir, mask_dir = Path(rgb_dir), Path(mask_dir)
+    images = lambda folder: [f for f in folder.iterdir() if f.suffix.lower() in IMAGE_EXTENSIONS]
+    last_index = max([_index_after_prefix(f, "RL_RGB_") for f in images(rgb_dir)]
+                     + [_index_after_prefix(f, "RL_MASK_") for f in images(mask_dir)] + [0])
+    new_rgb = sorted(f for f in images(rgb_dir) if not f.name.startswith("RL_RGB_"))
+    new_mask = sorted(f for f in images(mask_dir) if not f.name.startswith("RL_MASK_"))
+    if not new_rgb and not new_mask:
+        print("No new screenshots to rename.")
+        return
+    if len(new_rgb) != len(new_mask):
+        print(f"Warning: {len(new_rgb)} new RGB and {len(new_mask)} new mask screenshots; "
+              f"renaming the first {min(len(new_rgb), len(new_mask))} pairs.")
+    for i, (rgb, mask) in enumerate(zip(new_rgb, new_mask), start=last_index + 1):
+        rgb.rename(rgb_dir / f"RL_RGB_{i}{rgb.suffix.lower()}")
+        mask.rename(mask_dir / f"RL_MASK_{i}{mask.suffix.lower()}")
+    print(f"Renamed {min(len(new_rgb), len(new_mask))} pairs, starting at index {last_index + 1}.")
 
-    processed_count = 0
 
-    for mask_path in sorted(mask_dir.iterdir()):
-        if not mask_path.is_file():
-            continue
+def screenshot_pairs(rgb_dir, mask_dir):
+    """(frame number, RGB path, mask render path) for every frame with both screenshots."""
+    rgb_by_frame = {m.group(1): p for p in Path(rgb_dir).iterdir() if (m := re.match(r"RL_RGB_(.+)\.png", p.name))}
+    pairs = [(m.group(1), rgb_by_frame[m.group(1)], p) for p in Path(mask_dir).iterdir()
+             if (m := re.match(r"RL_MASK_(.+)\.png", p.name)) and m.group(1) in rgb_by_frame]
+    return sorted(pairs, key=lambda t: (len(t[0]), t[0]))
 
-        m = mask_re.match(mask_path.name)
-        if not m or m.group(1) not in rgb_by_stem:
-            continue
 
-        stem = m.group(1)
-        rgb_path = rgb_by_stem[stem]
+def _label_one_frame(job):
+    frame, rgb_path, mask_path, label_dir, colored_dir = job
+    rgb = np.array(Image.open(rgb_path).convert("RGB"))
+    mask_render = np.array(Image.open(mask_path).convert("RGB"))
+    if mask_render.shape != rgb.shape:
+        return {"frame": frame, "error": f"size mismatch: rgb {rgb.shape[1::-1]} vs mask {mask_render.shape[1::-1]}"}
+    label, info = build_label(mask_render, rgb, return_info=True)
+    Image.fromarray(label).save(label_dir / f"RL_LABEL_{frame}.png")
+    Image.fromarray(LABEL_COLORS[label]).save(colored_dir / f"RL_LABEL_{frame}.png")
+    row = {"frame": frame, "ball_found": info["found"], "shape": info.get("shape"), "method": info.get("method"),
+           "green_gain": info.get("change_level"), "ball_px": int((label == BALL).sum()),
+           "car_px": int((label == CAR).sum()), "green_px": info["green_px"]}
+    for key in ("inliers", "fill", "visible", "bg_frac", "score"):
+        row[key] = info.get(key)
+    if "axes" in info:
+        row["radius_px"] = info["axes"][1]
+    return row
 
-        try:
-            rgb = np.array(Image.open(rgb_path).convert("RGB"))
-            mask = np.array(Image.open(mask_path).convert("RGB"))
 
-            if rgb.shape != mask.shape:
-                raise ValueError(
-                    f"shape mismatch: rgb {rgb.shape} vs mask {mask.shape}"
-                )
-
-            label = build_label(rgb, mask, **build_kwargs)
-
-            if save_colored:
-                output_image = PALETTE[label]
-            else:
-                output_image = label.astype(np.uint8)
-
-            Image.fromarray(output_image).save(out_dir / f"{stem}.png")
-            processed_count += 1
-
-            if verbose:
-                n_ball = int((label == LABEL_BALL).sum())
-                n_car = int((label == LABEL_CAR).sum())
-                print(f" {stem}: ball={n_ball:>6}px  car={n_car:>7}px")
-
-        except Exception as e:
-            if verbose:
-                print(f" skip {stem}: {e}")
-
-    if verbose:
-        print(f"Processed {processed_count} pair(s) -> {out_dir}")
+def build_all_labels(rgb_dir, mask_dir, label_dir, colored_dir, workers=None):
+    """Writes class-index labels to label_dir and coloured labels to colored_dir; returns one row per frame."""
+    label_dir, colored_dir = Path(label_dir), Path(colored_dir)
+    label_dir.mkdir(parents=True, exist_ok=True)
+    colored_dir.mkdir(parents=True, exist_ok=True)
+    jobs = [(frame, rgb, mask, label_dir, colored_dir) for frame, rgb, mask in screenshot_pairs(rgb_dir, mask_dir)]
+    workers = workers or max(1, min(8, (os.cpu_count() or 2) - 1))
+    with ProcessPoolExecutor(workers) as pool:
+        rows = list(tqdm(pool.map(_label_one_frame, jobs, chunksize=4), total=len(jobs), desc="labels"))
+    return pd.DataFrame(rows)
